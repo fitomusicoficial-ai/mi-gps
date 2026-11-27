@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mi GPS">
+<meta name="theme-color" content="#0f172a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<title>Mi GPS</title>
+<style>
+  :root{--bg:#0f172a;--card:#1e293b;--txt:#f1f5f9;--mut:#94a3b8;--ok:#22c55e;--bad:#ef4444;--acc:#3b82f6}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font-family:-apple-system,system-ui,sans-serif}
+  #login{display:flex;flex-direction:column;justify-content:center;gap:12px;min-height:100%;padding:24px;padding-top:max(24px,env(safe-area-inset-top))}
+  #login h1{margin:0 0 4px;font-size:28px}
+  #login p{margin:0 0 8px;color:var(--mut);font-size:14px}
+  input,button{font:inherit;border-radius:12px;border:0;padding:14px}
+  input{background:var(--card);color:var(--txt);width:100%;font-size:16px}
+  button{background:var(--acc);color:#fff;font-weight:600;cursor:pointer}
+  button.sec{background:var(--card);color:var(--txt)}
+  #err{color:var(--bad);font-size:14px;min-height:18px}
+  #app{display:none;height:100%;flex-direction:column}
+  #map{flex:1;min-height:0}
+  #panel{background:var(--bg);padding:12px 12px max(12px,env(safe-area-inset-bottom));max-height:42%;overflow:auto;border-top:1px solid #334155}
+  .dev{background:var(--card);border-radius:14px;padding:12px;margin-bottom:8px;border:2px solid transparent}
+  .dev.sel{border-color:var(--acc)}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .name{font-weight:700;font-size:16px}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;background:var(--mut)}
+  .dot.online{background:var(--ok)} .dot.offline{background:var(--bad)}
+  .meta{color:var(--mut);font-size:13px;margin-top:4px;line-height:1.5}
+  .btns{display:flex;gap:8px;margin-top:10px}
+  .btns button{flex:1;padding:10px;font-size:13px}
+  #top{position:absolute;top:max(10px,env(safe-area-inset-top));right:10px;z-index:1000}
+  #top button{padding:8px 12px;font-size:13px;background:rgba(15,23,42,.85)}
+  .pin{font-size:30px;line-height:30px;text-align:center;filter:drop-shadow(0 2px 3px rgba(0,0,0,.5))}
+</style>
+</head>
+<body>
+
+<div id="login">
+  <h1>📍 Mi GPS</h1>
+  <p>Conecta con tu servidor Traccar para ver tu coche en vivo.</p>
+  <input id="url" type="url" inputmode="url" autocapitalize="off" placeholder="https://tu-servidor.com">
+  <input id="user" type="email" autocapitalize="off" placeholder="Correo">
+  <input id="pass" type="password" placeholder="Contraseña">
+  <button id="go">Entrar</button>
+  <div id="err"></div>
+</div>
+
+<div id="app">
+  <div id="top"><button id="out" class="sec">Salir</button></div>
+  <div id="map"></div>
+  <div id="panel"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let cfg = null;
+try { cfg = JSON.parse(localStorage.getItem('cfg') || 'null'); } catch(e){}
+let map, markers = {}, track = null, timer = null, devices = [], positions = {}, selected = null, firstFit = true;
+
+const auth = () => 'Basic ' + btoa(unescape(encodeURIComponent(cfg.user + ':' + cfg.pass)));
+
+async function api(path){
+  const r = await fetch(cfg.url + '/api' + path, { headers: { Authorization: auth(), Accept: 'application/json' }});
+  if (r.status === 401) throw new Error('Correo o contraseña incorrectos');
+  if (!r.ok) throw new Error('Error del servidor (' + r.status + ')');
+  return r.json();
+}
+
+function normUrl(u){
+  u = u.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  return u;
+}
+
+$('#go').onclick = async () => {
+  $('#err').textContent = '';
+  cfg = { url: normUrl($('#url').value), user: $('#user').value.trim(), pass: $('#pass').value };
+  if (!cfg.url || !cfg.user || !cfg.pass) { $('#err').textContent = 'Llena todos los campos'; return; }
+  $('#go').textContent = 'Conectando…';
+  try {
+    await api('/devices');
+    localStorage.setItem('cfg', JSON.stringify(cfg));
+    start();
+  } catch(e) {
+    $('#err').textContent = (e.message === 'Failed to fetch')
+      ? 'No se pudo conectar. Revisa la URL, que sea https y que el servidor permita CORS (ver README).'
+      : e.message;
+  }
+  $('#go').textContent = 'Entrar';
+};
+
+$('#out').onclick = () => {
+  localStorage.removeItem('cfg'); cfg = null; clearInterval(timer);
+  $('#app').style.display = 'none'; $('#login').style.display = 'flex';
+  if (map) { map.remove(); map = null; markers = {}; track = null; }
+};
+
+function initMap(){
+  map = L.map('map', { zoomControl: false }).setView([20.67, -103.35], 12);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '© OpenStreetMap'
+  }).addTo(map);
+  L.control.zoom({ position: 'topleft' }).addTo(map);
+}
+
+function start(){
+  $('#login').style.display = 'none';
+  $('#app').style.display = 'flex';
+  if (!map) initMap();
+  setTimeout(() => map.invalidateSize(), 100);
+  firstFit = true;
+  update();
+  clearInterval(timer);
+  timer = setInterval(update, 5000);
+}
+
+async function update(){
+  try {
+    const [d, p] = await Promise.all([api('/devices'), api('/positions')]);
+    devices = d; positions = {};
+    p.forEach(x => positions[x.deviceId] = x);
+    render();
+  } catch(e) { console.warn(e); }
+}
+
+const kmh = kn => Math.round((kn || 0) * 1.852);
+const ago = iso => {
+  if (!iso) return 'sin datos';
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return 'hace ' + Math.round(s) + ' s';
+  if (s < 3600) return 'hace ' + Math.round(s / 60) + ' min';
+  if (s < 86400) return 'hace ' + Math.round(s / 3600) + ' h';
+  return 'hace ' + Math.round(s / 86400) + ' d';
+};
+
+function render(){
+  const bounds = [];
+  devices.forEach(dv => {
+    const p = positions[dv.id];
+    if (!p) return;
+    const ll = [p.latitude, p.longitude];
+    bounds.push(ll);
+    if (!markers[dv.id]) {
+      markers[dv.id] = L.marker(ll, { icon: L.divIcon({ className: '', html: '<div class="pin">🚗</div>', iconSize: [30, 30], iconAnchor: [15, 15] }) }).addTo(map);
+    } else markers[dv.id].setLatLng(ll);
+  });
+  if (firstFit && bounds.length) {
+    map.fitBounds(bounds, { padding: [60, 60], maxZoom: 16 });
+    firstFit = false;
+  }
+  if (selected && positions[selected] && map._followSel) {
+    map.panTo([positions[selected].latitude, positions[selected].longitude]);
+  }
+
+  $('#panel').innerHTML = devices.map(dv => {
+    const p = positions[dv.id];
+    const batt = p?.attributes?.batteryLevel;
+    const ign = p?.attributes?.ignition;
+    return `<div class="dev ${selected === dv.id ? 'sel' : ''}" data-id="${dv.id}">
+      <div class="row"><div class="name"><span class="dot ${esc(dv.status)}"></span>${esc(dv.name)}</div>
+      <div class="meta">${p ? kmh(p.speed) + ' km/h' : ''}</div></div>
+      <div class="meta">${p ? 'Última posición ' + ago(p.fixTime) : 'Sin posición todavía'}
+      ${batt != null ? ' · 🔋 ' + esc(batt) + '%' : ''}${ign != null ? ' · ' + (ign ? 'Encendido' : 'Apagado') : ''}</div>
+      ${p ? `<div class="btns">
+        <button data-act="center" data-id="${dv.id}">Centrar</button>
+        <button data-act="hist" data-id="${dv.id}" class="sec">Últimas 24 h</button>
+        <button data-act="nav" data-id="${dv.id}" class="sec">Abrir en Mapas</button>
+      </div>` : ''}
+    </div>`;
+  }).join('') || '<div class="meta">No hay dispositivos en tu cuenta de Traccar.</div>';
+}
+
+$('#panel').addEventListener('click', async e => {
+  const b = e.target.closest('button');
+  const card = e.target.closest('.dev');
+  if (card) { selected = +card.dataset.id; }
+  if (!b) { render(); return; }
+  const id = +b.dataset.id, p = positions[id];
+  if (!p) return;
+  if (b.dataset.act === 'center') {
+    map.setView([p.latitude, p.longitude], 17);
+    map._followSel = true;
+  } else if (b.dataset.act === 'nav') {
+    window.open(`https://maps.apple.com/?daddr=${p.latitude},${p.longitude}`, '_blank');
+  } else if (b.dataset.act === 'hist') {
+    map._followSel = false;
+    b.textContent = 'Cargando…';
+    try {
+      const to = new Date().toISOString(), from = new Date(Date.now() - 864e5).toISOString();
+      const pts = await api(`/reports/route?deviceId=${id}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+      if (track) { map.removeLayer(track); track = null; }
+      if (pts.length > 1) {
+        track = L.polyline(pts.map(x => [x.latitude, x.longitude]), { color: '#3b82f6', weight: 4 }).addTo(map);
+        map.fitBounds(track.getBounds(), { padding: [40, 40] });
+      } else alert('No hay recorrido en las últimas 24 horas.');
+    } catch(err) { alert(err.message); }
+  }
+  render();
+});
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+if (cfg && cfg.url) start();
+</script>
+</body>
+</html>
